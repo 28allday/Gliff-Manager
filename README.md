@@ -47,9 +47,9 @@ the common setup problems, and connect each machine the right way.
 | Shown | What the fix does |
 |-------|-------------------|
 | gliff is not installed there | Installs gliff on that machine from its own package repository |
-| Ready, with a fix button | Installs a small `gliff-server` wrapper so plain `gliff` works too (see below) |
+| Ready, with a fix button | Installs a small `gliff-server` wrapper so plain `gliff` works too (gliff older than 0.4.0 there; see below) |
 | Hyprland runs as another user | Switches the entry to that user, who owns the session |
-| Host key not saved yet / changed | Opens an ssh login so you can check and accept the key |
+| Host key not saved yet / changed | Opens an ssh login so you can check and accept the key (see below) |
 | Tailscale wants you to sign in again | Opens an ssh login and the Tailscale sign-in page in your browser; approve it there |
 
 Status that needs your attention shows in the urgent colour. "Login refused"
@@ -58,6 +58,15 @@ again" comes from a Tailscale SSH policy in check mode: every so often (12
 hours by default) it wants a fresh browser sign-in before it lets ssh in.
 Connecting checks for this first, so you get the message rather than a gliff
 window that hangs.
+
+Like gliff 0.4.2 and later, the check saves a machine's host key the first
+time it reaches it, unless your ssh config sets `StrictHostKeyChecking`
+itself. A key that has changed is never accepted: that still shows "Host key
+changed".
+
+Machines it cannot reach show why: "Name not found" (renamed, or gone from
+the network), "ssh is not accepting logins" (the machine answers but its ssh
+server is off), "This is this computer", or plain "Offline".
 
 ## Requirements
 
@@ -128,7 +137,9 @@ accent colour while a gliff window is connected. In a gliff window,
 
 On some machines an ssh login gets no `XDG_RUNTIME_DIR`, so `gliff-server`
 cannot find the Hyprland session and the connection fails with "find Hyprland
-instance". Gliff-Manager works around this by itself when it connects. The fix
+instance". gliff 0.4.0 and later find the session by themselves, so this
+only matters on a machine with an older gliff. Gliff-Manager works around it
+by itself when it connects. The fix
 button installs `/usr/local/bin/gliff-server`, a three-line script that fills
 the variable in and runs the real server, so that plain `gliff` and its saved
 tabs work as well.
@@ -147,6 +158,9 @@ On this computer, nothing runs with `sudo`. It writes:
   or off.
 - `~/.ssh/config`: only while **Short tab names** is on, and only the one
   `Include` line described above.
+- `~/.ssh/known_hosts`: through ssh itself, the host key of a machine checked
+  for the first time, as gliff 0.4.2 and later do when they connect. Not when
+  your ssh config sets `StrictHostKeyChecking`, and never over a changed key.
 
 On a remote machine, the checks only read. The fix buttons copy a small script
 into `~/.cache/gliff-manager/` there, then open a terminal on this computer

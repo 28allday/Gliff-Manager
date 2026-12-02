@@ -52,6 +52,9 @@ SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=5 -o Serve
 # browser sign-in has run out. The login then waits, with no prompt, until
 # someone approves it in a browser.
 TS_CHECK_TEXT='Tailscale SSH requires an additional check'
+# gliff-server finds the remote session under /run/user/<uid> by itself from
+# this version on; older ones need XDG_RUNTIME_DIR set by the ssh session.
+SESSION_SELF_VERSION=0.4.0
 
 # Ceilings. The panel runs inside the desktop shell, so nothing it reads or
 # lists may grow without bound.
@@ -588,8 +591,34 @@ echo "displays=$n"
 echo "outputs=${outs# }"
 '
 
+# ssh's settings for TARGET as `ssh -G` resolves them (aliases, Match blocks).
+ssh_settings() { timeout 5 ssh -G -- "$1" </dev/null 2>/dev/null | head -c 65536; }
+
+# The option that saves a machine's host key on first contact, as gliff 0.4.2
+# and later do when they connect: only when ssh config leaves host key checking
+# at its default (ask), since -o would override the user's own choice. A key
+# that has CHANGED still fails.
+hostkey_opt() {
+  printf '%s\n' "$1" | grep -qx 'stricthostkeychecking ask' &&
+    printf '%s' '-o StrictHostKeyChecking=accept-new'
+  return 0
+}
+
+# True when SETTINGS (from ssh_settings) point at this computer.
+is_this_computer() {
+  host=$(printf '%s\n' "$1" | awk '$1 == "hostname" { print tolower($2); exit }')
+  me=$(uname -n | tr '[:upper:]' '[:lower:]')
+  case $host in
+    localhost|127.*|::1) return 0 ;;
+    "${me%%.*}"|"${me%%.*}".*) return 0 ;;
+  esac
+  return 1
+}
+
 probe_one() {
   target=$1
+  settings=$(ssh_settings "$target")
+  hk=$(hostkey_opt "$settings")
   pdir=$(mktemp -d) || die "mktemp failed"
   # Both streams from the remote are capped: stdout in the pipe, stderr
   # through a fifo, whose reader must be started first (opening a fifo for
@@ -598,7 +627,7 @@ probe_one() {
   tail -c 4096 <"$pdir/err" >"$pdir/reason" &
   tailpid=$!
   # shellcheck disable=SC2086
-  out=$( { printf '%s' "$REMOTE_PROBE" | timeout 15 ssh $SSH_OPTS -- "$target" sh -s 2>"$pdir/err"
+  out=$( { printf '%s' "$REMOTE_PROBE" | timeout 15 ssh $SSH_OPTS $hk -- "$target" sh -s 2>"$pdir/err"
            echo $? >"$pdir/rc"; } | head -c "$PROBE_CAP")
   wait "$tailpid"
   rc=$(cat "$pdir/rc" 2>/dev/null)
@@ -613,13 +642,25 @@ probe_one() {
       *"tailnet policy does not permit"*|*"Permission denied"*) reach=denied ;;
       *"REMOTE HOST IDENTIFICATION HAS CHANGED"*) reach=hostkey-changed ;;
       *"Host key verification failed"*|*"No ED25519 host key"*|*"host key"*) reach=hostkey ;;
+      *"Could not resolve hostname"*|*"Name or service not known"*) reach=unknown-host ;;
+      *"Connection refused"*) reach=refused ;;
       *) reach=offline ;;
+    esac
+    # A machine that turns out to be this one: its own name in the list, from
+    # an old setup or a tailnet suggestion taken by mistake.
+    case $reach in
+      refused|offline|unknown-host|denied) is_this_computer "$settings" && reach=self ;;
     esac
   fi
 
   printf '%s\n' "$out" | jq -R -s \
     --arg target "$target" --arg reach "$reach" --arg reason "$reason" \
-    --arg checked "$(date +%s)" '
+    --arg checked "$(date +%s)" --arg selfv "$SESSION_SELF_VERSION" '
+    # True when version A (pacman form, 0.4.3-1) is older than B, or when A
+    # does not parse: then assume the old behaviour, which is the safe side.
+    def nums: sub("-[0-9]+$"; "") | split(".") | map(tonumber? // null);
+    def older_than($b): (nums) as $a | ($b | nums) as $c
+      | if ($a | length) == 0 or ($a | any(. == null)) then true else $a < $c end;
     (split("\n") | map(select(test("^[a-z_]+=")) | capture("^(?<k>[a-z_]+)=(?<v>.*)$"))
       | map({ (.k): (.v | .[0:200]) }) | add // {}) as $r
     | { target: $target, reach: $reach,
@@ -634,6 +675,8 @@ probe_one() {
         xdg: (($r.xdg // "0") == "1"),
         hyprOwner: ($r.hypr_owner // ""),
         session: (($r.session // "0") == "1"),
+        sessionGap: ((($r.xdg // "0") != "1") and (($r.wrapped // "0") != "1")
+          and (($r.gliff // "") | older_than($selfv))),
         displays: (($r.displays // "0") | tonumber? // 0),
         outputs: (($r.outputs // "") | split(" ") | map(select(length > 0)) | .[0:16]) }'
 }
@@ -752,7 +795,9 @@ resolve_mode() {
 ENV_SERVER_BIN='sh -c '"'"': "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR; exec gliff-server "$@"'"'"' gliff-server'
 
 needs_env_server() {
-  probe_read "$1" | jq -e '.reach == "ok" and (.xdg | not) and (.wrapped | not)' >/dev/null 2>&1
+  # A check cached before sessionGap existed falls back to the old rule.
+  probe_read "$1" | jq -e '.reach == "ok"
+    and (if has("sessionGap") then .sessionGap else (.xdg | not) and (.wrapped | not) end)' >/dev/null 2>&1
 }
 
 # Close a gliff window and wait for it to go, so its sessions are down before
@@ -820,9 +865,10 @@ launch_window() {
 # shows nothing while it waits, so its window would just sit there frozen.
 # Gives up after 8 s; anything else that goes wrong is left to gliff.
 tailscale_signin_needed() {
+  hk=$(hostkey_opt "$(ssh_settings "$1")")
   err=$(mktemp) || die "mktemp failed"
   # shellcheck disable=SC2086
-  ssh $SSH_OPTS -- "$1" true </dev/null >/dev/null 2>"$err" &
+  ssh $SSH_OPTS $hk -- "$1" true </dev/null >/dev/null 2>"$err" &
   spid=$!
   i=0
   while [ $i -lt 80 ] && kill -0 "$spid" 2>/dev/null &&

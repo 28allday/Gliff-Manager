@@ -132,6 +132,12 @@ Panel {
     if (!p) return { tone: "dim", text: root.checking ? "Checking…" : "Not checked yet", fix: "" }
     if (p.reach === "tailscale-check")
       return { tone: "warn", text: "Tailscale wants you to sign in again", fix: "signin" }
+    if (p.reach === "self")
+      return { tone: "dim", text: "This is this computer", fix: "" }
+    if (p.reach === "unknown-host")
+      return { tone: "warn", text: "Name not found — renamed or gone from the network?", fix: "" }
+    if (p.reach === "refused")
+      return { tone: "dim", text: "On, but ssh is not accepting logins", fix: "" }
     if (p.reach === "offline")
       return { tone: "dim", text: "Offline or not answering ssh", fix: "" }
     if (p.reach === "denied")
@@ -148,12 +154,20 @@ Panel {
       return { tone: "warn", text: "gliff is not installed there", fix: "install" }
     var bits = [p.arch, p.channel].filter(function(s) { return s })
     var text = "Ready · " + bits.join(" · ")
-    if (root.localInfo && root.localInfo.version && p.gliff !== root.localInfo.version)
-      text = "Ready · gliff " + p.gliff + " there, " + root.localInfo.version + " here"
-    if (!p.xdg && !p.wrapped)
+    // Compare gliff itself, not the package release (0.4.3-1 and 0.4.3-2 match).
+    var there = root.bareVersion(p.gliff)
+    var here = root.localInfo && root.localInfo.version ? root.bareVersion(root.localInfo.version) : ""
+    if (here !== "" && there !== here)
+      text = "Ready · gliff " + there + " there, " + here + " here"
+    // gliff-server 0.4.0 and later find the session themselves; a check cached
+    // before sessionGap existed falls back to the old rule.
+    var gap = p.sessionGap !== undefined ? p.sessionGap : (!p.xdg && !p.wrapped)
+    if (gap)
       return { tone: "ok", text: text, fix: "fix-session" }
     return { tone: "ok", text: text, fix: "" }
   }
+
+  function bareVersion(v) { return (v || "").replace(/-\d+$/, "") }
 
   function fixLabel(fix, m) {
     if (fix === "install") return "Install gliff on " + root.shortHost(m.target)
@@ -508,7 +522,7 @@ Panel {
               : root.checking ? "Checking machines"
               : root.machines.length + (root.machines.length === 1 ? " machine" : " machines")
                 + " · " + root.liveCount + " connected"
-            detail: root.localInfo && root.localInfo.installed ? root.localInfo.version.replace(/-\d+$/, "") : ""
+            detail: root.localInfo && root.localInfo.installed ? root.bareVersion(root.localInfo.version) : ""
             foreground: root.foreground
             fontFamily: root.fontFamily
             iconComponent: Component {
