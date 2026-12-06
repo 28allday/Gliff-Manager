@@ -62,9 +62,13 @@ window that hangs.
 The checks never save a host key by themselves. They run in the background,
 so they leave host keys to your own ssh settings: with ssh's default, a
 machine seen for the first time shows "Host key not saved yet", and its fix
-opens a terminal where ssh shows you the fingerprint and asks. Connecting
-stops at the same point rather than let the key be accepted unseen. A key
-that has changed is never accepted: that shows "Host key changed".
+opens a terminal where ssh shows you the fingerprint and asks. A key that has
+changed is never accepted: that shows "Host key changed".
+
+gliff saves a new machine's host key by itself as it connects, so Connect
+first logs in once over ssh, quietly, under your own ssh settings, and starts
+gliff only if that login succeeds. If it fails, times out, or ends in a way
+Gliff-Manager does not recognise, gliff is not started and the row says why.
 
 The sign-in fix opens a link only if it is on `login.tailscale.com`, and only
 after showing you the address and asking. A tailnet that signs in somewhere

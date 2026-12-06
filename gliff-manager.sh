@@ -866,13 +866,18 @@ launch_window() {
   die "gliff did not start"
 }
 
-# What stands between TARGET and a connection that needs the user first:
-# "signin" when Tailscale SSH holds the login for a browser sign-in (gliff
-# shows nothing while it waits, so its window would just sit there frozen),
-# "hostkey" when its host key is not saved yet, "hostkey-changed" when the
-# saved key no longer matches, or nothing. A new key has to be accepted by the
-# user in a terminal, never as a side effect of gliff connecting. Gives up
-# after 8 s; anything else that goes wrong is left to gliff.
+# Log in to TARGET once, with no one to ask, and say how it went: "ok" only
+# when that login succeeded. Otherwise "signin" when Tailscale SSH holds the
+# login for a browser sign-in (gliff shows nothing while it waits, so its
+# window would just sit there frozen), "hostkey" when its host key is not
+# saved yet, "hostkey-changed" when the saved key no longer matches, and
+# "failed" for everything else: no answer within 8 s, a refused login, or
+# anything this does not recognise.
+#
+# gliff saves a new machine's host key by itself as it connects, so it is
+# started only after "ok": a login that succeeded here, under the user's own
+# ssh settings, means the key is one they have already accepted. Not knowing
+# is never taken as a yes.
 connect_precheck() {
   err=$(mktemp) || die "mktemp failed"
   # shellcheck disable=SC2086
@@ -884,15 +889,23 @@ connect_precheck() {
     sleep 0.1
     i=$((i + 1))
   done
-  kill "$spid" 2>/dev/null
-  wait "$spid" 2>/dev/null
+  if kill -0 "$spid" 2>/dev/null; then
+    # Still going: it never finished, so it never succeeded.
+    kill "$spid" 2>/dev/null
+    wait "$spid" 2>/dev/null
+    rc=124
+  else
+    wait "$spid" 2>/dev/null
+    rc=$?
+  fi
   said=$(head -c 4096 "$err")
   rm -f "$err"
   case $said in
-    *"$TS_CHECK_TEXT"*) echo signin ;;
-    *"REMOTE HOST IDENTIFICATION HAS CHANGED"*) echo hostkey-changed ;;
-    *"Host key verification failed"*|*"No ED25519 host key"*) echo hostkey ;;
+    *"$TS_CHECK_TEXT"*) echo signin; return 0 ;;
+    *"REMOTE HOST IDENTIFICATION HAS CHANGED"*) echo hostkey-changed; return 0 ;;
+    *"Host key verification failed"*|*"No ED25519 host key"*) echo hostkey; return 0 ;;
   esac
+  if [ "$rc" -eq 0 ]; then echo ok; else echo failed; fi
   return 0
 }
 
@@ -935,6 +948,12 @@ connect() {
     hostkey-changed)
       probe_mark "$target" hostkey-changed "REMOTE HOST IDENTIFICATION HAS CHANGED"
       die "The host key of $host has changed. Use the fix button (F) on its row."
+      ;;
+    ok) ;;
+    *)
+      # Refresh what the panel knows, so the row says why.
+      probe_cached "$target" >/dev/null 2>&1 || true
+      die "Could not log in to $host over ssh, so gliff was not started. Its row in the panel says why."
       ;;
   esac
   mode=$(resolve_mode "$target")
