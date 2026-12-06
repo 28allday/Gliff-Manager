@@ -50,7 +50,7 @@ the common setup problems, and connect each machine the right way.
 | Ready, with a fix button | Installs a small `gliff-server` wrapper so plain `gliff` works too (gliff older than 0.4.0 there; see below) |
 | Hyprland runs as another user | Switches the entry to that user, who owns the session |
 | Host key not saved yet / changed | Opens an ssh login so you can check and accept the key (see below) |
-| Tailscale wants you to sign in again | Opens an ssh login and the Tailscale sign-in page in your browser; approve it there |
+| Tailscale wants you to sign in again | Opens an ssh login in a terminal, shows the Tailscale sign-in link and asks before opening it in your browser; approve it there |
 
 Status that needs your attention shows in the urgent colour. "Login refused"
 means ssh, or Tailscale SSH's policy, does not allow that user. "Sign in
@@ -59,10 +59,17 @@ hours by default) it wants a fresh browser sign-in before it lets ssh in.
 Connecting checks for this first, so you get the message rather than a gliff
 window that hangs.
 
-Like gliff 0.4.2 and later, the check saves a machine's host key the first
-time it reaches it, unless your ssh config sets `StrictHostKeyChecking`
-itself. A key that has changed is never accepted: that still shows "Host key
-changed".
+The checks never save a host key by themselves. They run in the background,
+so they leave host keys to your own ssh settings: with ssh's default, a
+machine seen for the first time shows "Host key not saved yet", and its fix
+opens a terminal where ssh shows you the fingerprint and asks. Connecting
+stops at the same point rather than let the key be accepted unseen. A key
+that has changed is never accepted: that shows "Host key changed".
+
+The sign-in fix opens a link only if it is on `login.tailscale.com`, and only
+after showing you the address and asking. A tailnet that signs in somewhere
+else (a self-hosted control server) still gets the link printed in the
+terminal, to open yourself.
 
 Machines it cannot reach show why: "Name not found" (renamed, or gone from
 the network), "ssh is not accepting logins" (the machine answers but its ssh
@@ -158,9 +165,9 @@ On this computer, nothing runs with `sudo`. It writes:
   or off.
 - `~/.ssh/config`: only while **Short tab names** is on, and only the one
   `Include` line described above.
-- `~/.ssh/known_hosts`: through ssh itself, the host key of a machine checked
-  for the first time, as gliff 0.4.2 and later do when they connect. Not when
-  your ssh config sets `StrictHostKeyChecking`, and never over a changed key.
+- `~/.ssh/known_hosts`: through ssh itself, and only when you accept a
+  machine's host key in the terminal its fix opens. Never from a background
+  check, and never over a changed key.
 
 On a remote machine, the checks only read. The fix buttons copy a small script
 into `~/.cache/gliff-manager/` there, then open a terminal on this computer

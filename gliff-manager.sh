@@ -85,10 +85,19 @@ bounded_copy() { # <src> <dst> <max-bytes>
   [ "$(wc -c <"$2")" -le "$3" ]
 }
 
+# True when VALUE as a whole matches PATTERN. grep -x matches line by line, so
+# a value with a line break in it would pass on the strength of one good line
+# and carry the rest along with it: such a value never matches.
+matches() {
+  case $1 in *"
+"*) return 1 ;; esac
+  printf '%s' "$1" | grep -Eqx -- "$2"
+}
+
 # user@host only, and never starting with "-", so a target can't smuggle an
 # ssh option or a shell word into any command below.
 valid_target() {
-  printf '%s' "$1" | grep -Eqx '([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*'
+  matches "$1" '([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*'
 }
 
 need_target() {
@@ -294,7 +303,7 @@ names_build() (
       printf '%s\n' "$hidden" | grep -qxF -- "$t" && continue
       host=${t#*@}
       alias=$(printf '%s' "${host%%.*}" | tr '[:upper:]' '[:lower:]')
-      printf '%s' "$alias" | grep -Eqx '[a-z0-9][a-z0-9-]*' || continue
+      matches "$alias" '[a-z0-9][a-z0-9-]*' || continue
       [ "$alias" = "$t" ] && continue
       printf '%s\t%s\n' "$alias" "$t"
     done | awk -F'\t' '{ n[$1]++; line[NR] = $0; a[NR] = $1 } END { for (i = 1; i <= NR; i++) if (n[a[i]] == 1) print line[i] }' |
@@ -594,15 +603,12 @@ echo "outputs=${outs# }"
 # ssh's settings for TARGET as `ssh -G` resolves them (aliases, Match blocks).
 ssh_settings() { timeout 5 ssh -G -- "$1" </dev/null 2>/dev/null | head -c 65536; }
 
-# The option that saves a machine's host key on first contact, as gliff 0.4.2
-# and later do when they connect: only when ssh config leaves host key checking
-# at its default (ask), since -o would override the user's own choice. A key
-# that has CHANGED still fails.
-hostkey_opt() {
-  printf '%s\n' "$1" | grep -qx 'stricthostkeychecking ask' &&
-    printf '%s' '-o StrictHostKeyChecking=accept-new'
-  return 0
-}
+# Nothing here ever passes ssh a StrictHostKeyChecking option. Every check is
+# made in the background with no one to ask, so host keys are handled exactly
+# as the user's own ssh config says. With ssh's default that means a machine
+# seen for the first time is not trusted: the check reports "hostkey", and the
+# key is saved only by the trust fix, in a terminal, where ssh shows the
+# fingerprint and the user answers.
 
 # True when SETTINGS (from ssh_settings) point at this computer.
 is_this_computer() {
@@ -618,7 +624,6 @@ is_this_computer() {
 probe_one() {
   target=$1
   settings=$(ssh_settings "$target")
-  hk=$(hostkey_opt "$settings")
   pdir=$(mktemp -d) || die "mktemp failed"
   # Both streams from the remote are capped: stdout in the pipe, stderr
   # through a fifo, whose reader must be started first (opening a fifo for
@@ -627,7 +632,7 @@ probe_one() {
   tail -c 4096 <"$pdir/err" >"$pdir/reason" &
   tailpid=$!
   # shellcheck disable=SC2086
-  out=$( { printf '%s' "$REMOTE_PROBE" | timeout 15 ssh $SSH_OPTS $hk -- "$target" sh -s 2>"$pdir/err"
+  out=$( { printf '%s' "$REMOTE_PROBE" | timeout 15 ssh $SSH_OPTS -- "$target" sh -s 2>"$pdir/err"
            echo $? >"$pdir/rc"; } | head -c "$PROBE_CAP")
   wait "$tailpid"
   rc=$(cat "$pdir/rc" 2>/dev/null)
@@ -839,7 +844,7 @@ launch_window() {
     headless) set -- "$@" --headless ;;
     output:*)
       name=${mode#output:}
-      printf '%s' "$name" | grep -Eqx '[A-Za-z0-9._-]+' || die "bad output name: $name"
+      matches "$name" '[A-Za-z0-9._-]+' || die "bad output name: $name"
       set -- "$@" --output "$name"
       ;;
   esac
@@ -861,14 +866,17 @@ launch_window() {
   die "gliff did not start"
 }
 
-# True when Tailscale SSH holds a login to TARGET for a browser sign-in. gliff
-# shows nothing while it waits, so its window would just sit there frozen.
-# Gives up after 8 s; anything else that goes wrong is left to gliff.
-tailscale_signin_needed() {
-  hk=$(hostkey_opt "$(ssh_settings "$1")")
+# What stands between TARGET and a connection that needs the user first:
+# "signin" when Tailscale SSH holds the login for a browser sign-in (gliff
+# shows nothing while it waits, so its window would just sit there frozen),
+# "hostkey" when its host key is not saved yet, "hostkey-changed" when the
+# saved key no longer matches, or nothing. A new key has to be accepted by the
+# user in a terminal, never as a side effect of gliff connecting. Gives up
+# after 8 s; anything else that goes wrong is left to gliff.
+connect_precheck() {
   err=$(mktemp) || die "mktemp failed"
   # shellcheck disable=SC2086
-  ssh $SSH_OPTS $hk -- "$1" true </dev/null >/dev/null 2>"$err" &
+  ssh $SSH_OPTS -- "$1" true </dev/null >/dev/null 2>"$err" &
   spid=$!
   i=0
   while [ $i -lt 80 ] && kill -0 "$spid" 2>/dev/null &&
@@ -878,22 +886,26 @@ tailscale_signin_needed() {
   done
   kill "$spid" 2>/dev/null
   wait "$spid" 2>/dev/null
-  needed=1
-  head -c 4096 "$err" | grep -qF "$TS_CHECK_TEXT" && needed=0
+  said=$(head -c 4096 "$err")
   rm -f "$err"
-  return $needed
+  case $said in
+    *"$TS_CHECK_TEXT"*) echo signin ;;
+    *"REMOTE HOST IDENTIFICATION HAS CHANGED"*) echo hostkey-changed ;;
+    *"Host key verification failed"*|*"No ED25519 host key"*) echo hostkey ;;
+  esac
+  return 0
 }
 
-# Mark TARGET's last check as waiting for a Tailscale sign-in, keeping the rest
-# of what is known about it, so the panel offers the sign-in fix.
-probe_mark_signin() {
+# Mark TARGET's last check as REACH (with REASON), keeping the rest of what is
+# known about it, so the panel offers the matching fix.
+probe_mark() {
   mkdir -p "$PROBES" || return 1
   old=$(probe_read "$1" 2>/dev/null) || old=''
   [ -n "$old" ] || old='{}'
   tmp=$(mktemp "$PROBES/.probe.XXXXXX") || return 1
-  if printf '%s' "$old" | jq --arg t "$1" --arg r "$TS_CHECK_TEXT" --arg c "$(date +%s)" '
+  if printf '%s' "$old" | jq --arg t "$1" --arg reach "$2" --arg r "$3" --arg c "$(date +%s)" '
       { outputs: [], displays: 0 } + . +
-      { target: $t, reach: "tailscale-check", reason: $r, checked: ($c | tonumber) }' >"$tmp"; then
+      { target: $t, reach: $reach, reason: $r, checked: ($c | tonumber) }' >"$tmp"; then
     mv -f "$tmp" "$PROBES/$(slug "$1").json"
   else
     rm -f "$tmp"
@@ -910,10 +922,21 @@ connect() {
     echo "already connected"
     return 0
   fi
-  if tailscale_signin_needed "$target"; then
-    probe_mark_signin "$target"
-    die "Tailscale wants you to sign in before it lets ssh into $(printf '%s' "$target" | sed 's/^.*@//'). Use the fix button (F) on its row."
-  fi
+  host=$(printf '%s' "$target" | sed 's/^.*@//')
+  case $(connect_precheck "$target") in
+    signin)
+      probe_mark "$target" tailscale-check "$TS_CHECK_TEXT"
+      die "Tailscale wants you to sign in before it lets ssh into $host. Use the fix button (F) on its row."
+      ;;
+    hostkey)
+      probe_mark "$target" hostkey "Host key verification failed"
+      die "The host key of $host is not saved yet. Use the fix button (F) on its row to check and save it."
+      ;;
+    hostkey-changed)
+      probe_mark "$target" hostkey-changed "REMOTE HOST IDENTIFICATION HAS CHANGED"
+      die "The host key of $host has changed. Use the fix button (F) on its row."
+      ;;
+  esac
   mode=$(resolve_mode "$target")
   live=$(live_json)
   wpid=$(gliff_procs | jq -r --arg m "$mode" '[ .[] | select(.mode == $m) | .pid ] | first // empty')
@@ -1101,24 +1124,47 @@ echo
 ssh -t -- "$1" true && echo "Logged in to $1; its host key is saved."' "$1"
 }
 
+# The one address a sign-in link may have: Tailscale's own login site, over
+# https, with nothing but a plain path after it. The link arrives in what the
+# other machine's ssh prints, so it is not taken on trust: a link to anywhere
+# else, or one carrying a user name, a port or a query, is not this.
+signin_url() {
+  matches "$1" 'https://login\.tailscale\.com/[A-Za-z0-9/_-]{1,200}' || return 1
+  printf '%s\n' "$1"
+}
+
 # Tailscale SSH in "check" mode prints a sign-in link and holds the login
-# until it is approved. Open that link in the browser and wait here, so the
-# approval lands on a login that is still waiting for it.
+# until it is approved. Offer to open that link in the browser and wait here,
+# so the approval lands on a login that is still waiting for it. The link is
+# opened only if it is on Tailscale's login site and the user says yes to the
+# address shown. What ssh prints is shown with control characters removed.
 signin() {
   in_terminal '
 echo "Tailscale SSH on $1 wants you to confirm it is you."
-echo "Your browser opens the Tailscale sign-in page: approve the login there."
-echo "If no browser opens, open the link below yourself."
+echo "It prints a sign-in link. You are asked before your browser opens it;"
+echo "approve the login there."
 echo
 rcf=$(mktemp) || exit 1
 { ssh -o ConnectTimeout=10 -- "$1" true; echo $? >"$rcf"; } 2>&1 |
   while IFS= read -r line; do
-    line=$(printf "%s" "$line" | tr -d "\r")
+    line=$(printf "%s" "$line" | LC_ALL=C tr -cd "\\40-\\176\\t" | head -c 2000)
     printf "%s\n" "$line"
     case $line in
       *"To authenticate, visit:"*)
-        url=$(printf "%s" "$line" | grep -Eo "https://[A-Za-z0-9./?=&_%~:#@+-]+" | head -n 1)
-        [ -n "$url" ] && setsid -f xdg-open "$url" >/dev/null 2>&1 </dev/null
+        found=$(printf "%s" "$line" | grep -Eo "https?://[^[:space:]]+" | head -n 1)
+        if url=$(sh "$2" signin-url "$found" 2>/dev/null); then
+          printf "\nOpen %s in your browser? [Y/n] " "$url"
+          answer=
+          read -r answer </dev/tty || answer=n
+          case $answer in
+            ""|y|Y|yes|Yes) setsid -f xdg-open "$url" >/dev/null 2>&1 </dev/null ;;
+            *) echo "Not opened. Open the link above yourself to sign in." ;;
+          esac
+        else
+          echo
+          echo "That link is not on login.tailscale.com, so it was not opened."
+          echo "Open it yourself only if you know where it leads."
+        fi
         ;;
     esac
   done
@@ -1170,7 +1216,7 @@ case $cmd in
     mode=${2:-}
     case $mode in
       auto|headless|mirror) ;;
-      output:*) printf '%s' "${mode#output:}" | grep -Eqx '[A-Za-z0-9._-]+' || die "bad output name" ;;
+      output:*) matches "${mode#output:}" '[A-Za-z0-9._-]+' || die "bad output name" ;;
       *) die "mode must be auto, headless, mirror or output:NAME" ;;
     esac
     prefs_update --arg t "$1" --arg m "$mode" '.machines[$t] = ((.machines[$t] // {}) + { mode: $m })'
@@ -1180,7 +1226,7 @@ case $cmd in
     prefs_update --arg v "$1" '.video = $v'
     ;;
   hide-peer)
-    printf '%s' "${1:-}" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9.-]*' || die "not a host name: ${1:-}"
+    matches "${1:-}" '[A-Za-z0-9][A-Za-z0-9.-]*' || die "not a host name: ${1:-}"
     prefs_update --arg d "$1" --argjson max "$MAX_HIDDEN_PEERS" \
       '.hiddenPeers = ((.hiddenPeers // []) - [$d] + [$d] | .[-$max:])'
     ;;
@@ -1200,6 +1246,7 @@ case $cmd in
   install) need_target "$@"; install_gliff "$1" ;;
   trust) need_target "$@"; trust "$1" ;;
   signin) need_target "$@"; signin "$1" ;;
+  signin-url) signin_url "${1:-}" || die "not a Tailscale sign-in link" ;;
   check) need_target "$@"; check "$1" ;;
   rescue)
     need_target "$@"
