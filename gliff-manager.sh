@@ -12,7 +12,10 @@
 #   gliff-manager.sh connect TARGET     open a gliff window for TARGET
 #   gliff-manager.sh disconnect TARGET  close the gliff window(s) for TARGET
 #   gliff-manager.sh add TARGET         remember TARGET
-#   gliff-manager.sh forget TARGET      hide TARGET from the list
+#   gliff-manager.sh forget TARGET      hide TARGET from the list ("add" lists
+#                                       it again)
+#   gliff-manager.sh remove TARGET      delete TARGET from the list and from
+#                                       gliff's own saved machines
 #   gliff-manager.sh set-mode TARGET auto|headless|mirror|output:NAME
 #   gliff-manager.sh set-video auto|cpu|gpu
 #   gliff-manager.sh hide-peer DNSNAME  stop offering a tailnet machine
@@ -175,6 +178,63 @@ gliff_set_list() {
   mv -f "$tmp" "$GLIFF_CONFIG"
 }
 
+# Take one machine out of every list gliff saved, under any name it goes by.
+# With only its names to drop, gliff's file is left alone if none is in it.
+gliff_drop_machine() ( # <target>
+  [ -e "$GLIFF_CONFIG" ] || return 0
+  dir=$(mktemp -d "${GLIFF_CONFIG%/*}/.remove.XXXXXX") || exit 1
+  trap 'rm -rf "$dir"' EXIT HUP INT TERM
+  bounded_copy "$GLIFF_CONFIG" "$dir/src" "$TEXT_CAP" || exit 1
+  names_identity_map | jq -r --arg t "$1" '$t, (to_entries[] | select(.value == $t) | .key)' >"$dir/drop" || exit 1
+  awk '
+    FILENAME == ARGV[1] { drop[$0] = 1; next }
+    function array(    value, result, sep) {
+      while (match(buffer, /"[^"]*"/)) {
+        value = substr(buffer, RSTART + 1, RLENGTH - 2)
+        buffer = substr(buffer, RSTART + RLENGTH)
+        if (!(value in drop)) { result = result sep "\"" value "\""; sep = ", " }
+      }
+      print key " = [" result "]"
+    }
+    /^[[:space:]]*(machines|recent_machines|open)[[:space:]]*=/ {
+      key = $0; sub(/=.*/, "", key); gsub(/[[:space:]]/, "", key)
+      buffer = ""; collecting = 1
+    }
+    collecting {
+      buffer = buffer $0
+      if (index($0, "]")) { array(); collecting = 0 }
+      next
+    }
+    /^[[:space:]]*shown[[:space:]]*=/ {
+      if (match($0, /"[^"]*"/) && (substr($0, RSTART + 1, RLENGTH - 2) in drop)) next
+    }
+    { print }
+    END { if (collecting) exit 1 }
+  ' "$dir/drop" "$dir/src" >"$dir/config" || exit 1
+  grep -oF -f "$dir/drop" "$dir/src" >/dev/null || return 0
+  mv -f "$dir/config" "$GLIFF_CONFIG"
+)
+
+# True when gliff's own saved machines include TARGET, under any name.
+gliff_remembers() { # <target>
+  gliff_machines | jq -R -s -e --argjson map "$(names_identity_map)" --arg t "$1" '
+    split("\n") | map(select(length > 0) | $map[.] // .) | index($t) != null' >/dev/null
+}
+
+# Delete a machine rather than hide it. An open gliff window keeps its own copy
+# of the machine list and saves it again, which would bring the machine back.
+machine_remove() { # <target>
+  live_json | jq -e --arg t "$1" 'any(.[]; .target == $t)' >/dev/null &&
+    die "$1 is connected; disconnect it first"
+  if gliff_remembers "$1" && [ "$(gliff_procs | jq 'length')" -gt 0 ]; then
+    die "close the open gliff windows first, or gliff will save $1 again"
+  fi
+  gliff_drop_machine "$1" || die "cannot update $GLIFF_CONFIG"
+  prefs_update --arg t "$1" 'if .machines then .machines |= del(.[$t]) else . end'
+  rm -f "$PROBES/$(slug "$1").json"
+  names_sync
+}
+
 # --------------------------------------------------------------- short names
 #
 # gliff names a tab after exactly what it connects to, so me@studio.example.net
@@ -284,8 +344,10 @@ names_capture_live() (
 )
 
 # Work out an alias per machine (the host's first label) and write the ssh
-# config and the map. A name two machines would share, or one the user's own
-# config defines, is left out, and that machine keeps its full name.
+# config and the map. When two machines would share a name, the one already
+# using it keeps it, so a name that works never stops working because another
+# machine joined the list; with no such machine, none of them gets it. A name
+# the user's own config defines is left out. Those machines keep full names.
 names_build() (
   mkdir -p "${NAMES_MAP%/*}" || die "cannot create ${NAMES_MAP%/*}"
   old=$(names_identity_map)
@@ -297,7 +359,8 @@ names_build() (
   ssh_config_without_names "$dir/current" >"$dir/user"
   # -F replaces both default config files, so include system defaults too.
   printf '\nHost *\nInclude "%s"\n' "$SSH_SYSTEM_CONFIG" >>"$dir/user"
-  reserved=$(names_identity_map)
+  reserved=$(names_sessions | jq '[.[]] | add // {}')
+  names_map | jq -r 'to_entries[] | "\(.key)\t\(.value)"' >"$dir/held" || die "cannot read $NAMES_MAP"
   hidden=$(prefs_read | jq -r '.machines // {} | to_entries[] | select(.value.hidden == true) | .key')
   pairs=$(machine_targets | head -n "$MAX_MACHINES" | while IFS= read -r t; do
       printf '%s\n' "$hidden" | grep -qxF -- "$t" && continue
@@ -306,7 +369,11 @@ names_build() (
       matches "$alias" '[a-z0-9][a-z0-9-]*' || continue
       [ "$alias" = "$t" ] && continue
       printf '%s\t%s\n' "$alias" "$t"
-    done | awk -F'\t' '{ n[$1]++; line[NR] = $0; a[NR] = $1 } END { for (i = 1; i <= NR; i++) if (n[a[i]] == 1) print line[i] }' |
+    done | awk -F'\t' '
+      FILENAME == ARGV[1] { held[$0] = 1; next }
+      { n[$1]++; line[++count] = $0; a[count] = $1 }
+      END { for (i = 1; i <= count; i++) if (n[a[i]] == 1 || line[i] in held) print line[i] }
+    ' "$dir/held" - |
     while IFS="$(printf '\t')" read -r alias t; do
       # Do not reuse an alias still identifying a different live session.
       printf '%s' "$reserved" | jq -e --arg a "$alias" --arg t "$t" \
@@ -775,6 +842,7 @@ status_json() {
           | select([ $targets[] | sub("^[^@]*@"; "") ] | index($d) | not)
           | select(($prefs.hiddenPeers // []) | index($d) | not) ] | .[0:$maxPeers]),
         hiddenPeers: (($prefs.hiddenPeers // []) | length),
+        hiddenList: [ $targets[] | select($prefs.machines[.].hidden // false) ],
         hiddenMachines: ([ $targets[] | select($prefs.machines[.].hidden // false) ] | length) }'
 }
 
@@ -1230,6 +1298,7 @@ case $cmd in
     rm -f "$PROBES/$(slug "$1").json"
     names_sync
     ;;
+  remove) need_target "$@"; machine_remove "$1" ;;
   set-mode)
     need_target "$@"
     mode=${2:-}

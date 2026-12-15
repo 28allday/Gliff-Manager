@@ -136,7 +136,12 @@ and the `Include` line under it.
 | Enter | Connect or disconnect the machine; on a problem, run its fix |
 | M | Change the machine's mode |
 | F | Run the machine's fix |
-| Delete | Hide the machine, or the tailnet machine, from the list. "show them again" under each list brings hidden ones back |
+| Delete | Hide the machine, or the tailnet machine, from the list. On a hidden machine, remove it |
+
+Hidden machines are kept under the list: choose "see them" to show one again, or
+to remove it. Removing a machine takes it out of Gliff-Manager and out of gliff's
+own saved machines; nothing changes on the machine itself, and you can add it
+again as `user@host`. If gliff has the machine saved, close its windows first.
 | A | Add a machine |
 | R | Check every machine again |
 
@@ -165,8 +170,8 @@ On this computer, nothing runs with `sudo`. It writes:
 - `~/.cache/gliff-manager/`: the last check of each machine, and which short
   names running windows were opened with.
 - gliff's own `~/.config/gliff/config.toml`: the list of machines to reopen,
-  before each launch, and the machine names when short names are switched on
-  or off.
+  before each launch, the machine names when short names are switched on
+  or off, and a machine you remove.
 - `~/.ssh/config`: only while **Short tab names** is on, and only the one
   `Include` line described above.
 - `~/.ssh/known_hosts`: through ssh itself, and only when you accept a

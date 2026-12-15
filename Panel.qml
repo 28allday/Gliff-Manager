@@ -38,7 +38,8 @@ Panel {
   property var suggestions: []        // [{ name, dns, tailscaleSsh }]
   property var others: []             // gliff windows the manager did not open
   property int hiddenPeers: 0         // tailnet machines hidden from the list
-  property int hiddenMachines: 0      // your machines hidden from the list
+  property var hiddenList: []         // your machines hidden from the list, as user@host
+  property bool hiddenOpen: false     // the hidden machines are unfolded
   property int moreMachines: 0        // machines past the list's limit
   property int moreSuggestions: 0     // tailnet machines past the list's limit
   property bool loaded: false
@@ -48,13 +49,17 @@ Panel {
   property bool actionError: false
 
   // ---------------------------------------------------------------- cursor
-  // One flat cursor over machines, then tailnet suggestions, then the video
-  // row, so arrow keys walk the whole panel.
+  // One flat cursor over machines, the hidden machines and the line that
+  // unfolds them, tailnet suggestions, then the video and names rows, so arrow
+  // keys walk the whole panel.
   property int cursorIndex: 0
   property bool cursorActive: false
   property bool editing: false
 
-  readonly property int videoIndex: machines.length + suggestions.length
+  readonly property int hiddenToggleIndex: hiddenList.length > 0 ? machines.length : -1
+  readonly property int hiddenFirst: machines.length + (hiddenList.length > 0 ? 1 : 0)
+  readonly property int suggestionFirst: hiddenFirst + (hiddenOpen ? hiddenList.length : 0)
+  readonly property int videoIndex: suggestionFirst + suggestions.length
   readonly property int namesIndex: videoIndex + 1
   readonly property int cursorCount: namesIndex + 1
 
@@ -69,7 +74,9 @@ Panel {
   function activateCursor() {
     var i = root.cursorIndex
     if (i < root.machines.length) root.primaryAction(root.machines[i])
-    else if (i < root.videoIndex) root.useSuggestion(root.suggestions[i - root.machines.length])
+    else if (i === root.hiddenToggleIndex) root.hiddenOpen = !root.hiddenOpen
+    else if (i < root.suggestionFirst) root.showMachine(root.hiddenList[i - root.hiddenFirst])
+    else if (i < root.videoIndex) root.useSuggestion(root.suggestions[i - root.suggestionFirst])
     else if (i === root.videoIndex) root.cycleVideo()
     else root.toggleShortNames()
   }
@@ -253,7 +260,17 @@ Panel {
 
   function forget(m) {
     if (!m) return
-    root.run(["forget", m.target], "Hid " + root.shortHost(m.target) + " — \"show them again\" below the list brings it back")
+    root.run(["forget", m.target], "Hid " + root.shortHost(m.target) + " — it is under \"hidden\" below the list")
+  }
+
+  function showMachine(target) {
+    if (!target) return
+    root.run(["add", target], "Showing " + target + " again", true)
+  }
+
+  function removeMachine(target) {
+    if (!target) return
+    root.run(["remove", target], "Removed " + target + " — add it again any time as user@host")
   }
 
   property bool namesBusy: false
@@ -323,7 +340,8 @@ Panel {
     root.moreSuggestions = suggestions.length - root.suggestions.length
     root.others = Array.isArray(data.others) ? data.others.slice(0, 64) : []
     root.hiddenPeers = Number(data.hiddenPeers) || 0
-    root.hiddenMachines = Number(data.hiddenMachines) || 0
+    root.hiddenList = Array.isArray(data.hiddenList) ? data.hiddenList.slice(0, 64).map(String) : []
+    if (root.hiddenList.length === 0) root.hiddenOpen = false
     var n = root.others.length
     for (var i = 0; i < root.machines.length; i++) n += (root.machines[i].live || []).length
     root.liveCount = n
@@ -335,7 +353,9 @@ Panel {
     var item = null
     var i = root.cursorIndex
     if (i < root.machines.length) item = machineColumn.children[i]
-    else if (i < root.videoIndex) item = suggestionColumn.children[i - root.machines.length]
+    else if (i === root.hiddenToggleIndex) item = hiddenToggle
+    else if (i < root.suggestionFirst) item = hiddenColumn.children[i - root.hiddenFirst]
+    else if (i < root.videoIndex) item = suggestionColumn.children[i - root.suggestionFirst]
     else if (i === root.videoIndex) item = videoRow
     else item = namesRow
     if (!item || !panelFlick) return
@@ -431,6 +451,7 @@ Panel {
   onOpenedChanged: if (opened) {
     root.cursorActive = false
     root.editing = false
+    root.hiddenOpen = false
     root.firstPass = true
     if (panelFlick) panelFlick.contentY = 0
     root.refresh(false)
@@ -489,7 +510,9 @@ Panel {
         if (!root.cursorActive) return
         var i = root.cursorIndex
         if (i < root.machines.length) root.forget(root.machines[i])
-        else if (i < root.videoIndex) root.hidePeer(root.suggestions[i - root.machines.length])
+        else if (i === root.hiddenToggleIndex) return
+        else if (i < root.suggestionFirst) root.removeMachine(root.hiddenList[i - root.hiddenFirst])
+        else if (i < root.videoIndex) root.hidePeer(root.suggestions[i - root.suggestionFirst])
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
@@ -613,19 +636,39 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              visible: root.hiddenMachines > 0
-              text: root.hiddenMachines + " hidden · show them again"
-              color: showHiddenMachines.containsMouse ? root.foreground : root.dim
+              id: hiddenToggle
+              readonly property bool lit: hiddenMouse.containsMouse || root.cursorOn(root.hiddenToggleIndex)
+              visible: root.hiddenList.length > 0
+              text: root.hiddenList.length + " hidden · " + (root.hiddenOpen ? "fold away" : "see them")
+              color: lit ? root.foreground : root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              font.underline: showHiddenMachines.containsMouse
+              font.underline: lit
 
               MouseArea {
-                id: showHiddenMachines
+                id: hiddenMouse
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.run(["show-machines"], "Showing every hidden machine again", true)
+                onClicked: root.hiddenOpen = !root.hiddenOpen
+              }
+            }
+
+            Column {
+              id: hiddenColumn
+              visible: root.hiddenOpen && root.hiddenList.length > 0
+              width: parent.width
+              spacing: Style.space(2)
+
+              Repeater {
+                model: root.hiddenOpen ? root.hiddenList : []
+                HiddenRow {
+                  required property var modelData
+                  required property int index
+                  width: hiddenColumn.width
+                  target: modelData
+                  rowIndex: root.hiddenFirst + index
+                }
               }
             }
 
@@ -704,7 +747,7 @@ Panel {
                   required property int index
                   width: suggestionColumn.width
                   peer: modelData
-                  rowIndex: root.machines.length + index
+                  rowIndex: root.suggestionFirst + index
                 }
               }
             }
@@ -1028,6 +1071,63 @@ Panel {
         fontFamily: root.fontFamily
         Layout.alignment: Qt.AlignVCenter
         onClicked: root.forget(row.machine)
+      }
+    }
+  }
+
+  // A hidden machine, by its full user@host: two that differ only in the user
+  // name are exactly what ends up here.
+  component HiddenRow: CursorSurface {
+    id: hrow
+    property string target: ""
+    property int rowIndex: 0
+
+    hasCursor: root.cursorOn(rowIndex)
+    foreground: root.foreground
+    implicitHeight: hrowContent.implicitHeight + Style.space(4)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      onEntered: { root.cursorActive = true; root.cursorIndex = hrow.rowIndex }
+    }
+
+    RowLayout {
+      id: hrowContent
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(6)
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        Layout.fillWidth: true
+        text: hrow.target
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        elide: Text.ElideRight
+      }
+
+      PanelActionButton {
+        iconText: "󰈈"
+        tooltipText: "Show in the list again"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        Layout.alignment: Qt.AlignVCenter
+        onClicked: root.showMachine(hrow.target)
+      }
+
+      PanelActionButton {
+        iconText: "󰆴"
+        tooltipText: "Remove from Gliff-Manager and gliff"
+        foreground: root.foreground
+        hoverColor: root.urgent
+        fontFamily: root.fontFamily
+        Layout.alignment: Qt.AlignVCenter
+        onClicked: root.removeMachine(hrow.target)
       }
     }
   }
