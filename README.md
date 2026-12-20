@@ -86,7 +86,7 @@ server is off), "This is this computer", or plain "Offline".
   default yet: add it with `omarchy pkg add gliff`. The install fix in the
   panel does this for a remote machine.
 - ssh access to each machine with a key: checks run without a password prompt.
-- `jq` (part of Omarchy) and, for the Tailscale list, `tailscale`.
+- `jq` and `python3` (part of Omarchy) and, for the Tailscale list, `tailscale`.
 
 ## Install
 
@@ -137,13 +137,13 @@ and the `Include` line under it.
 | M | Change the machine's mode |
 | F | Run the machine's fix |
 | Delete | Hide the machine, or the tailnet machine, from the list. On a hidden machine, remove it |
+| A | Add a machine |
+| R | Check every machine again |
 
 Hidden machines are kept under the list: choose "see them" to show one again, or
 to remove it. Removing a machine takes it out of Gliff-Manager and out of gliff's
 own saved machines; nothing changes on the machine itself, and you can add it
 again as `user@host`. If gliff has the machine saved, close its windows first.
-| A | Add a machine |
-| R | Check every machine again |
 
 Right-click the bar icon to check every machine again. The icon turns the
 accent colour while a gliff window is connected. In a gliff window,

@@ -136,14 +136,448 @@ prefs_update() {
   fi
 }
 
-# The machines gliff itself remembers: the `machines` array of its config,
-# which may be written on one line or spread over several.
+# Read or update gliff's config.toml with Python's TOML parser. Every update
+# parses the existing file within TEXT_CAP, edits only the root-level keys it
+# owns, and parses the result back to verify every unrelated key and table
+# stayed intact before the caller replaces config.toml.
+gliff_toml() {
+  python3 - "$TEXT_CAP" "$@" <<'PY'
+import copy
+import datetime
+import json
+import math
+import os
+import re
+import stat
+import sys
+import tomllib
+
+BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+SINGLE_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+LIST_KEYS = ("machines", "recent_machines", "open")
+
+
+def read_bounded(path, cap):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(cap + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > cap:
+        raise ValueError("file exceeds size cap")
+    return raw.decode("utf-8")
+
+
+def toml_equal(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return a == b
+    if isinstance(a, list):
+        return len(a) == len(b) and all(toml_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(toml_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def toml_string(value):
+    out = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def toml_key(key):
+    return key if SINGLE_BARE_KEY_RE.match(key) else toml_string(key)
+
+
+def format_toml_value(value):
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(format_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        parts = [f"{toml_key(k)} = {format_toml_value(v)}" for k, v in value.items()]
+        return "{" + ", ".join(parts) + "}"
+    raise TypeError(f"unsupported TOML value: {type(value).__name__}")
+
+
+def skip_ws(text, i):
+    n = len(text)
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    return i
+
+
+def scan_basic_string(text, i):
+    n = len(text)
+    if text[i:i + 3] == '"""':
+        i += 3
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+            elif text[i:i + 3] == '"""':
+                end = i + 3
+                while end < n and end - i < 5 and text[end] == '"':
+                    end += 1
+                return end
+            else:
+                i += 1
+        raise ValueError("unterminated multiline basic string")
+    i += 1
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i + 1
+        else:
+            i += 1
+    raise ValueError("unterminated basic string")
+
+
+def scan_literal_string(text, i):
+    n = len(text)
+    if text[i:i + 3] == "'''":
+        i += 3
+        while i < n:
+            if text[i:i + 3] == "'''":
+                end = i + 3
+                while end < n and end - i < 5 and text[end] == "'":
+                    end += 1
+                return end
+            i += 1
+        raise ValueError("unterminated multiline literal string")
+    end = text.find("'", i + 1)
+    if end == -1:
+        raise ValueError("unterminated literal string")
+    return end + 1
+
+
+def scan_key(text, i):
+    n = len(text)
+    segments = []
+    while True:
+        i = skip_ws(text, i)
+        if i >= n:
+            raise ValueError("unexpected end of key")
+        if text[i] == '"':
+            end = scan_basic_string(text, i)
+            segments.append(next(iter(tomllib.loads(text[i:end] + " = 0"))))
+            i = end
+        elif text[i] == "'":
+            end = scan_literal_string(text, i)
+            segments.append(text[i + 1:end - 1])
+            i = end
+        else:
+            match = BARE_KEY_RE.match(text, i)
+            if not match:
+                raise ValueError("invalid bare key")
+            segments.append(match.group(0))
+            i = match.end()
+        i = skip_ws(text, i)
+        if i < n and text[i] == ".":
+            i += 1
+            continue
+        return segments, i
+
+
+def scan_value(text, i):
+    n = len(text)
+    if i >= n:
+        raise ValueError("missing value")
+    ch = text[i]
+    if ch == '"':
+        return scan_basic_string(text, i)
+    if ch == "'":
+        return scan_literal_string(text, i)
+    if ch in "[{":
+        depth = 0
+        while i < n:
+            c = text[i]
+            if c == '"':
+                i = scan_basic_string(text, i)
+            elif c == "'":
+                i = scan_literal_string(text, i)
+            elif c == "#":
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl + 1
+            elif c in "[{":
+                depth += 1
+                i += 1
+            elif c in "]}":
+                depth -= 1
+                i += 1
+                if depth == 0:
+                    return i
+            else:
+                i += 1
+        raise ValueError("unterminated collection")
+    end = i
+    while end < n and text[end] not in ("#", "\r", "\n"):
+        end += 1
+    while end > i and text[end - 1] in (" ", "\t"):
+        end -= 1
+    if end == i:
+        raise ValueError("empty scalar value")
+    return end
+
+
+def root_statements(text):
+    n = len(text)
+    i = 0
+    root_end = n
+    statements = {}
+    while i < n:
+        line_start = i
+        i = skip_ws(text, i)
+        if i >= n:
+            break
+        if text[i] == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
+            continue
+        if text[i] == "\n":
+            i += 1
+            continue
+        if text[i] == "[":
+            root_end = line_start
+            break
+        stmt_start = i
+        segments, i = scan_key(text, i)
+        i = skip_ws(text, i)
+        if i >= n or text[i] != "=":
+            raise ValueError("expected '='")
+        i = skip_ws(text, i + 1)
+        value_end = scan_value(text, i)
+        j = skip_ws(text, value_end)
+        if j < n and text[j] == "#":
+            nl = text.find("\n", j)
+            line_end = n if nl == -1 else nl + 1
+        elif j < n and text[j] == "\r" and j + 1 < n and text[j + 1] == "\n":
+            line_end = j + 2
+        elif j < n and text[j] == "\n":
+            line_end = j + 1
+        elif j == n:
+            line_end = n
+        else:
+            raise ValueError("unexpected trailing content")
+        if len(segments) == 1:
+            statements[segments[0]] = (line_start, stmt_start, value_end, line_end)
+        i = line_end
+    return statements, root_end
+
+
+def apply_and_verify(text, edits, expected, dst):
+    edits.sort(key=lambda item: item[0], reverse=True)
+    prev_start = len(text)
+    updated = text
+    for start, end, replacement in edits:
+        if start < 0 or end < start or end > prev_start:
+            raise ValueError("overlapping edit span")
+        updated = updated[:start] + replacement + updated[end:]
+        prev_start = start
+    after = tomllib.loads(updated)
+    if not toml_equal(after, expected):
+        raise ValueError("verified TOML does not match expected state")
+    with open(dst, "wb") as stream:
+        stream.write(updated.encode("utf-8"))
+
+
+def main():
+    cap = int(sys.argv[1])
+    op = sys.argv[2]
+    src = sys.argv[3]
+
+    if op == "machines":
+        if not os.path.exists(src):
+            return
+        data = tomllib.loads(read_bounded(src, cap))
+        for key, value in data.items():
+            if key in ("machines", "recent_machines") and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and "\n" not in item and "\r" not in item:
+                        print(item)
+        return
+
+    dst = sys.argv[4]
+
+    if op == "set-list":
+        key = sys.argv[5]
+        items = sys.argv[6:]
+        if not SINGLE_BARE_KEY_RE.match(key):
+            raise ValueError("invalid key name")
+        exists = os.path.lexists(src)
+        text = read_bounded(src, cap) if exists else ""
+        before = tomllib.loads(text) if text else {}
+        if key in before and not isinstance(before[key], list):
+            raise ValueError(f"{key} is not a list")
+        expected = copy.deepcopy(before)
+        expected[key] = list(items)
+        if exists and toml_equal(before, expected):
+            return
+        statements, root_end = root_statements(text)
+        rendered = f"{key} = {format_toml_value(expected[key])}"
+        if key in statements:
+            _, stmt_start, value_end, _ = statements[key]
+            edits = [(stmt_start, value_end, rendered)]
+        else:
+            eol = "\r\n" if "\r\n" in text else "\n"
+            prefix = eol if root_end > 0 and text[root_end - 1] != "\n" else ""
+            edits = [(root_end, root_end, f"{prefix}{rendered}{eol}")]
+        apply_and_verify(text, edits, expected, dst)
+        return
+
+    if not os.path.lexists(src):
+        return
+    text = read_bounded(src, cap)
+    before = tomllib.loads(text)
+    expected = copy.deepcopy(before)
+
+    if op == "drop":
+        with open(sys.argv[5], "r", encoding="utf-8") as stream:
+            raw_drop = json.load(stream)
+        if not isinstance(raw_drop, list) or not all(isinstance(x, str) for x in raw_drop):
+            raise ValueError("invalid drop list")
+        drop = set(raw_drop)
+        changed = []
+        deleted = []
+        for key in LIST_KEYS:
+            if key in before and isinstance(before[key], list):
+                kept = [x for x in before[key] if not (isinstance(x, str) and x in drop)]
+                if not toml_equal(kept, before[key]):
+                    expected[key] = kept
+                    changed.append(key)
+        if "shown" in before and isinstance(before["shown"], str) and before["shown"] in drop:
+            del expected["shown"]
+            deleted.append("shown")
+        if not changed and not deleted:
+            return
+        statements, _ = root_statements(text)
+        edits = []
+        for key in changed:
+            if key not in statements:
+                raise ValueError(f"missing root key {key}")
+            _, stmt_start, value_end, _ = statements[key]
+            edits.append((stmt_start, value_end, f"{key} = {format_toml_value(expected[key])}"))
+        for key in deleted:
+            if key not in statements:
+                raise ValueError(f"missing root key {key}")
+            line_start, _, _, line_end = statements[key]
+            edits.append((line_start, line_end, ""))
+        apply_and_verify(text, edits, expected, dst)
+        return
+
+    if op == "rewrite":
+        with open(sys.argv[5], "r", encoding="utf-8") as stream:
+            names = json.load(stream)
+        if not isinstance(names, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in names.items()
+        ):
+            raise ValueError("invalid rename map")
+        changed = []
+        for key in LIST_KEYS:
+            if key in before and isinstance(before[key], list):
+                out = []
+                seen = set()
+                for item in before[key]:
+                    if isinstance(item, str):
+                        mapped = names.get(item, item)
+                        if mapped not in seen:
+                            seen.add(mapped)
+                            out.append(mapped)
+                    else:
+                        out.append(item)
+                if not toml_equal(out, before[key]):
+                    expected[key] = out
+                    changed.append(key)
+        if "shown" in before and isinstance(before["shown"], str):
+            mapped = names.get(before["shown"], before["shown"])
+            if mapped != before["shown"]:
+                expected["shown"] = mapped
+                changed.append("shown")
+        if not changed:
+            return
+        statements, _ = root_statements(text)
+        edits = []
+        for key in changed:
+            if key not in statements:
+                raise ValueError(f"missing root key {key}")
+            _, stmt_start, value_end, _ = statements[key]
+            edits.append((stmt_start, value_end, f"{key} = {format_toml_value(expected[key])}"))
+        apply_and_verify(text, edits, expected, dst)
+        return
+
+    raise ValueError(f"unknown operation: {op}")
+
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write(f"gliff-manager: toml {exc}\n")
+    sys.exit(1)
+PY
+}
+
+# Replace gliff's config.toml atomically, keeping permissions and any symlink.
+gliff_config_write() { # <content-file>
+  real=$GLIFF_CONFIG
+  if [ -L "$GLIFF_CONFIG" ]; then real=$(readlink -f -- "$GLIFF_CONFIG") || return 1; fi
+  mkdir -p "${real%/*}" || return 1
+  wtmp=$(mktemp "${real%/*}/.config.XXXXXX") || return 1
+  if { [ ! -e "$real" ] || chmod --reference="$real" "$wtmp"; } &&
+    cat "$1" >"$wtmp" && mv -f "$wtmp" "$real"; then
+    return 0
+  fi
+  rm -f "$wtmp"
+  return 1
+}
+
+# The machines gliff itself remembers: the root `machines` and `recent_machines`
+# arrays of its config.
 gliff_machines() {
   [ -r "$GLIFF_CONFIG" ] || return 0
-  head -c "$TEXT_CAP" "$GLIFF_CONFIG" | awk '
-    /^[[:space:]]*(machines|recent_machines)[[:space:]]*=/ { on = 1 }
-    on { print; if (index($0, "]")) on = 0 }
-  ' | grep -o '"[^"]*"' | tr -d '"'
+  gliff_toml machines "$GLIFF_CONFIG" 2>/dev/null || true
 }
 
 # gliff reconnects every machine in `open` when it starts, with the flags of
@@ -151,68 +585,28 @@ gliff_machines() {
 # list is written to exactly the machines the next window should hold.
 gliff_set_open() { gliff_set_list open "$@"; }
 
-# Replace one string array in gliff's config.toml, or add it.
-gliff_set_list() {
+# Replace one root string array in gliff's config.toml, or add it.
+gliff_set_list() (
   key=$1
   shift
-  list=$(for t in "$@"; do printf '"%s", ' "$t"; done)
-  line="$key = [${list%, }]"
-  mkdir -p "${GLIFF_CONFIG%/*}" || return 1
-  tmp=$(mktemp "${GLIFF_CONFIG%/*}/.config.XXXXXX") || return 1
-  if [ -r "$GLIFF_CONFIG" ]; then
-    bounded_copy "$GLIFF_CONFIG" "$tmp.src" "$TEXT_CAP" &&
-    awk -v key="$key" -v line="$line" '
-      !skip && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-        print line; done = 1
-        if (!index($0, "]")) skip = 1
-        next
-      }
-      skip { if (index($0, "]")) skip = 0; next }
-      { print }
-      END { if (!done) print line }
-    ' "$tmp.src" >"$tmp"
-  else
-    printf '%s\n' "$line" >"$tmp"
-  fi || { rm -f "$tmp" "$tmp.src"; return 1; }
-  rm -f "$tmp.src"
-  mv -f "$tmp" "$GLIFF_CONFIG"
-}
-
-# Take one machine out of every list gliff saved, under any name it goes by.
-# With only its names to drop, gliff's file is left alone if none is in it.
-gliff_drop_machine() ( # <target>
-  [ -e "$GLIFF_CONFIG" ] || return 0
-  dir=$(mktemp -d "${GLIFF_CONFIG%/*}/.remove.XXXXXX") || exit 1
+  dir=$(mktemp -d) || exit 1
   trap 'rm -rf "$dir"' EXIT HUP INT TERM
-  bounded_copy "$GLIFF_CONFIG" "$dir/src" "$TEXT_CAP" || exit 1
-  names_identity_map | jq -r --arg t "$1" '$t, (to_entries[] | select(.value == $t) | .key)' >"$dir/drop" || exit 1
-  awk '
-    FILENAME == ARGV[1] { drop[$0] = 1; next }
-    function array(    value, result, sep) {
-      while (match(buffer, /"[^"]*"/)) {
-        value = substr(buffer, RSTART + 1, RLENGTH - 2)
-        buffer = substr(buffer, RSTART + RLENGTH)
-        if (!(value in drop)) { result = result sep "\"" value "\""; sep = ", " }
-      }
-      print key " = [" result "]"
-    }
-    /^[[:space:]]*(machines|recent_machines|open)[[:space:]]*=/ {
-      key = $0; sub(/=.*/, "", key); gsub(/[[:space:]]/, "", key)
-      buffer = ""; collecting = 1
-    }
-    collecting {
-      buffer = buffer $0
-      if (index($0, "]")) { array(); collecting = 0 }
-      next
-    }
-    /^[[:space:]]*shown[[:space:]]*=/ {
-      if (match($0, /"[^"]*"/) && (substr($0, RSTART + 1, RLENGTH - 2) in drop)) next
-    }
-    { print }
-    END { if (collecting) exit 1 }
-  ' "$dir/drop" "$dir/src" >"$dir/config" || exit 1
-  grep -oF -f "$dir/drop" "$dir/src" >/dev/null || return 0
-  mv -f "$dir/config" "$GLIFF_CONFIG"
+  gliff_toml set-list "$GLIFF_CONFIG" "$dir/config" "$key" "$@" || exit 1
+  [ -f "$dir/config" ] || return 0
+  gliff_config_write "$dir/config"
+)
+
+# Take one machine out of every root list gliff saved, under any name it goes
+# by. Leaves gliff's file untouched when none of those names is present.
+gliff_drop_machine() ( # <target>
+  [ -e "$GLIFF_CONFIG" ] || [ -L "$GLIFF_CONFIG" ] || return 0
+  dir=$(mktemp -d) || exit 1
+  trap 'rm -rf "$dir"' EXIT HUP INT TERM
+  names_identity_map | jq -c --arg t "$1" \
+    '[ $t, (to_entries[] | select(.value == $t) | .key) ] | unique' >"$dir/drop.json" || exit 1
+  gliff_toml drop "$GLIFF_CONFIG" "$dir/config" "$dir/drop.json" || exit 1
+  [ -f "$dir/config" ] || return 0
+  gliff_config_write "$dir/config"
 )
 
 # True when gliff's own saved machines include TARGET, under any name.
@@ -407,46 +801,19 @@ names_sync() {
   if short_names_on; then names_build; fi
 }
 
-# Migrate every saved reference together, including the reopen list and the
-# selected tab. First resolve old aliases, then apply the new display names.
+# Migrate every saved root reference together, including the reopen list and
+# the selected tab. First resolve old aliases, then apply the new display names.
 gliff_rewrite_names() (
-  [ -r "$GLIFF_CONFIG" ] || return 0
-  dir=$(mktemp -d "${GLIFF_CONFIG%/*}/.rename.XXXXXX") || exit 1
+  [ -e "$GLIFF_CONFIG" ] || [ -L "$GLIFF_CONFIG" ] || return 0
+  dir=$(mktemp -d) || exit 1
   trap 'rm -rf "$dir"' EXIT HUP INT TERM
-  bounded_copy "$GLIFF_CONFIG" "$dir/src" "$TEXT_CAP" || exit 1
-  jq -n -r --argjson old "$1" --argjson new "$2" '
+  jq -n -c --argjson old "$1" --argjson new "$2" '
     ($new | to_entries | map({(.value): .key}) | add // {}) as $display
-    | ($old + ($display | with_entries(.value = .key))) | to_entries[]
-    | [.key, ($display[.value] // .value)] | @tsv' >"$dir/map" || exit 1
-  awk -F'\t' '
-    FILENAME == ARGV[1] { names[$1] = $2; next }
-    function rename(value) { return value in names ? names[value] : value }
-    function array(    value, result, sep, seen) {
-      while (match(buffer, /"[^"]*"/)) {
-        value = rename(substr(buffer, RSTART + 1, RLENGTH - 2))
-        buffer = substr(buffer, RSTART + RLENGTH)
-        if (!seen[value]++) { result = result sep "\"" value "\""; sep = ", " }
-      }
-      print key " = [" result "]"
-    }
-    /^[[:space:]]*(machines|recent_machines|open)[[:space:]]*=/ {
-      key = $0; sub(/=.*/, "", key); gsub(/[[:space:]]/, "", key)
-      buffer = ""; collecting = 1
-    }
-    collecting {
-      buffer = buffer $0
-      if (index($0, "]")) { array(); collecting = 0 }
-      next
-    }
-    /^[[:space:]]*shown[[:space:]]*=/ {
-      if (match($0, /"[^"]*"/)) {
-        print "shown = \"" rename(substr($0, RSTART + 1, RLENGTH - 2)) "\""
-        next
-      }
-    }
-    { print }
-    END { if (collecting) exit 1 }
-  ' "$dir/map" "$dir/src" >"$dir/config" && mv -f "$dir/config" "$GLIFF_CONFIG"
+    | ($old + ($display | with_entries(.value = .key)))
+    | with_entries(.value = ($display[.value] // .value))' >"$dir/map.json" || exit 1
+  gliff_toml rewrite "$GLIFF_CONFIG" "$dir/config" "$dir/map.json" || exit 1
+  [ -f "$dir/config" ] || return 0
+  gliff_config_write "$dir/config"
 )
 
 # Replace the ssh config atomically, so a failure never leaves it half
@@ -1276,6 +1643,7 @@ ssh -t -- "$1" env "XDG_RUNTIME_DIR=/run/user/$2" gliff-probe all' "$1" "$uid"
 # ------------------------------------------------------------------- main
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 cmd=${1:-}
 [ $# -gt 0 ] && shift
