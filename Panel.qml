@@ -696,7 +696,12 @@ Panel {
                 font.family: root.fontFamily
                 onActiveFocusChanged: root.editing = activeFocus
                 Keys.onPressed: function(event) {
-                  if (event.key === Qt.Key_Escape) {
+                  if (event.key === Qt.Key_V && !(event.modifiers & Qt.AltModifier)
+                      && ((event.modifiers & Qt.ControlModifier && event.modifiers & Qt.ShiftModifier)
+                          || event.modifiers & Qt.MetaModifier)) {
+                    if (!event.isAutoRepeat) addField.paste()
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_Escape) {
                     addField.text = ""
                     root.editing = false
                     keyCatcher.forceActiveFocus()
